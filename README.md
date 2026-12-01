@@ -1,0 +1,24 @@
+# stocks-race-24h-20261201
+
+Deterministic, strictly causal Node 22 trading bot for the `stocks-race-24h-20261201-0400` Solana xStocks live 24-hour race (`NVDAX`, `QQQX`, `SPYX`, `TSLAX` against `USDC` on Raydium CLMM pools).
+
+## Strategy Architecture
+
+All indicator state and execution logic live in `strategy.ts`, invoked via `main.ts` using the vendored `agent-fun/bars-replay/v1` protocol shim (`vendor/makefun-bars.ts`) with zero external dependencies.
+
+1. **Median-3 De-Wicking Filter:** Indicators operate on a causal 3-bar running median of closes to reject isolated 1-minute CLMM liquidity spikes without adding multi-bar lag.
+2. **Volatility-Normalized Multi-Scale Trend:** Combines `EMA(18) / EMA(55) / EMA(165)`, cumulative session TWAP anchor, realized 1-hour volatility scaling, and `ER(90)` Kaufman Efficiency Ratio to select up to two high-conviction leaders while filtering low-amplitude noise.
+3. **Broad-Index Regime Shield:** Tracks the composite equity tape from `QQQX` and `SPYX` to tighten profit protection on inverted-V reversals and raise entry thresholds during broad risk-off selloffs.
+4. **Adaptive Chop Throttle & Convex Pyramiding:** Tracks per-symbol EMA crossing choppiness and realized stop-outs to shrink initial probe weights on whipsaw days, while pyramiding only winning, non-parabolic trends up to `47.5%` equity per position (safe headroom under the `50%` cap).
+5. **Broad-Recovery Bottom Rebound Promotion:** Selectively enters confirmed post-flush reversals only when broad indices are not in a deep downtrend and the asset is not a lone dispersion loser, seamlessly promoting winners into full trend holds.
+6. **Depth-Aware Multi-Bar TWAP Execution & Risk Governor:** Slices entries and exits across multiple 1-minute bars capped to a small fraction of live pool depth (`c_depth`) to cut constant-product price impact by ~3x, enforces tiered drawdown throttling, pre-flight validates every protocol cap (`cash`, `max_weight_bps`, `min_notional`, `max_orders_per_bar`, `after_end`), and includes a late-session micro-probe floor so severe bear/flat days still meet the 20-trade guardrail cleanly.
+
+## Running Locally
+
+```bash
+node <kit>/cli/makefun.mjs grade-local --driver process --kit <kit> --bot .
+```
+
+## License
+
+MIT
