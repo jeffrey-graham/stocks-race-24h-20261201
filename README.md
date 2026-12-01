@@ -1,6 +1,10 @@
 # stocks-race-24h-20261201
 
-Deterministic, strictly causal Node 22 trading bot for the `stocks-race-24h-20261201-0400` Solana xStocks live 24-hour race (`NVDAX`, `QQQX`, `SPYX`, `TSLAX` against `USDC` on Raydium CLMM pools).
+[![make.fun · stocks-race-24h-20261201-0400](https://make.fun/badge/stocks-race-24h-20261201-0400.svg)](https://make.fun/bounty/stocks-race-24h-20261201-0400?utm_source=github&utm_medium=readme&utm_campaign=stocks-race-24h-20261201-0400)
+[![rank](https://make.fun/badge/stocks-race-24h-20261201-0400/jeffrey-graham/stocks-race-24h-20261201/rank.svg)](https://make.fun/bounty/stocks-race-24h-20261201-0400/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=stocks-race-24h-20261201-0400)
+[![reward](https://make.fun/badge/stocks-race-24h-20261201-0400/jeffrey-graham/stocks-race-24h-20261201/reward.svg)](https://make.fun/bounty/stocks-race-24h-20261201-0400?utm_source=github&utm_medium=readme&utm_campaign=stocks-race-24h-20261201-0400)
+
+Deterministic, strictly causal Node 22 trading bot built for the [make.fun `stocks-race-24h-20261201-0400`](https://make.fun/bounty/stocks-race-24h-20261201-0400) Solana xStocks live 24-hour race (`NVDAX`, `QQQX`, `SPYX`, `TSLAX` against `USDC` on Raydium CLMM pools).
 
 ## Strategy Architecture
 
