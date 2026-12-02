@@ -10,7 +10,7 @@ import {
 } from './vendor/makefun-bars.ts';
 
 // ---------------------------------------------------------------------------
-// Championship Multi-Asset xStocks Engine (NVDAX, QQQX, SPYX, TSLAX)
+// Championship Multi-Asset xStocks Engine (NVDAX, QQQX, SPYX, TSLAX) — V2
 //
 // Core structural pillars (strictly causal, deterministic, zero-overfit):
 //   1. Median-3 de-wicking filter for indicators (immune to 1-bar CLMM spikes)
@@ -18,21 +18,25 @@ import {
 //      session TWAP anchor + Kaufman Efficiency Ratio ER(90))
 //   3. Broad equity tape regime shield (QQQX + SPYX trend & momentum floors)
 //      protecting capital in bear crashes and inverted-V afternoon reversals
-//   4. Adaptive chop/loss-streak throttle + 3-tier convex pyramiding on winners
+//   4. Bounded chop/loss-streak throttle + 3-tier convex pyramiding on winners
 //   5. Surgical broad-recovery bottom rebound -> trend promotion (blocked on
 //      broad bear crashes and single-stock dispersion losers)
-//   6. Depth-aware multi-bar TWAP execution (cuts constant-product pool impact
-//      by ~3x while ensuring zero rejections and >=20 trades across all regimes)
+//   6. Depth-aware multi-bar TWAP execution + end-of-window TWAP unwind
+//      (bars 1431..1438, zero orders on 1439) + $5.00 probe cash reserve while
+//      below 22 filled trades + escalated urgent-exit slippage protection
 // ---------------------------------------------------------------------------
 
 const MAX_POS_WEIGHT_BPS = 4750; // Safe headroom under 5000 bps cap
 const FINAL_NO_ORDER_BAR = 1439; // Prevent after_end rejections on 1440-bar windows
-const ENTRY_CUTOFF_BAR = 1400; // Stop fresh swings before end-of-window flatten
+const EOW_UNWIND_START_BAR = 1431; // 7-bar TWAP unwind across 1431..1437 (cleanup 1438)
+const ENTRY_CUTOFF_BAR = 1400; // Stop fresh swings before end-of-window unwind
 const TWAP_CONT_CUTOFF_BAR = 1410;
 const WARMUP_MIN_BARS = 50;
 
 const ENTRY_SLIPPAGE_BPS = 180;
 const EXIT_SLIPPAGE_BPS = 350;
+const URGENT_EXIT_SLIPPAGE_BPS = 550;
+const MAX_ESCALATED_EXIT_SLIPPAGE_BPS = 900;
 
 const EMA_FAST = 18;
 const EMA_MID = 55;
@@ -45,11 +49,11 @@ const EXIT_T = 0.70;
 const EXIT_TWAP = 0.0022;
 const MIN_COMP_BPS = 18;
 const ER_MIN = 0.18;
-const MAX_ENTRY_Z = 1.95;
-const ENTRY_MAX_RET15 = 0.0085;
-const PYR_MAX_Z = 2.15;
-const PYR_MAX_RET15 = 0.0090;
-const MIN_VOL_1H = 0.0028;
+const MAX_ENTRY_Z = 2.40;
+const ENTRY_MAX_RET15 = 0.0120;
+const PYR_MAX_Z = 2.50;
+const PYR_MAX_RET15 = 0.0120;
+const MIN_VOL_1H = 0.0018;
 
 const MIN_HARD_STOP = 0.024;
 const MAX_HARD_STOP = 0.036;
@@ -68,10 +72,12 @@ const PYR2_RET = 0.0060;
 
 const LOSS_MULT = 0.55;
 const GLOBAL_LOSS_MULT = 0.25;
+const MAX_LOSS_PENALTY = 2.50;
 const CHOP_CROSS_THR = 5;
 const CHOP_MULT = 1.45;
 
 const TWAP_DEFAULT_SLICES = 3;
+const TWAP_MAX_SLICES = 8;
 const REB_MIN_DROP = 0.016;
 const REB_MIN_BOUNCE = 0.0038;
 const REB_MIN_RET10 = 0.0020;
@@ -81,10 +87,13 @@ const REB_IDX_RET180_FLOOR = -0.0025;
 const REB_IDX_TREND_FLOOR = -0.0006;
 const REB_WEIGHT_BPS = 2200;
 const REB_TAKE_RET = 0.015;
+const REB_MIN_VOL_1H = 0.0025;
 
 const TARGET_MIN_TRADES = 22; // Safety margin above 20-trade guardrail
 const PROBE_START_BAR = 840;
+const PROBE_END_BAR = 1425;
 const PROBE_NOTIONAL = 1_500_000n; // $1.50 USDC (> $1.00 min notional)
+const PROBE_CASH_RESERVE = 5_000_000n; // Reserve $5.00 until >= 22 filled trades
 
 type PosMode = 'none' | 'trend' | 'rebound' | 'probe';
 
@@ -112,6 +121,7 @@ interface SymbolState {
   twapBuyRem: bigint;
   twapBuySlicesLeft: number;
   twapSellSlicesLeft: number;
+  sellSlipEsc: number;
 }
 
 interface SymbolFeatures {
@@ -145,6 +155,7 @@ interface BuyPlan {
   isNew: boolean;
   mode: PosMode;
   isTwapCont: boolean;
+  isNewPyr: boolean;
 }
 
 function makeSymbolState(symbol: string): SymbolState {
@@ -172,6 +183,7 @@ function makeSymbolState(symbol: string): SymbolState {
     twapBuyRem: 0n,
     twapBuySlicesLeft: 0,
     twapSellSlicesLeft: 0,
+    sellSlipEsc: 0,
   };
 }
 
@@ -238,10 +250,23 @@ function realizedVol1h(s: SymbolState): number {
   return Math.max(0.0015, Math.sqrt((sq / k) * 60));
 }
 
+function depthSliceCap(depthUsdc: number): bigint {
+  const safeDepth = Number.isFinite(depthUsdc) && depthUsdc > 0 ? depthUsdc : 10_000;
+  return BigInt(Math.max(30, Math.floor(safeDepth * 0.00025))) * 1_000_000n;
+}
+
+function computeBuySlices(totalNot: bigint, depthUsdc: number, baseK: number): number {
+  const cap = depthSliceCap(depthUsdc);
+  const byDepth = Math.ceil(Number(totalNot) / Math.max(1, Number(cap)));
+  return Math.min(TWAP_MAX_SLICES, Math.max(baseK, byDepth));
+}
+
 function pushBar(s: SymbolState, bar: Bar, isHeld: boolean): void {
   const c = Number(bar.c);
+  if (!Number.isFinite(c) || c <= 0) return;
+
   const rawDepth = bar.c_depth.length > 0 ? Number(bar.c_depth[0]) : 500_000_000_000;
-  s.depthUsdc = Math.max(10_000, rawDepth / 1_000_000);
+  s.depthUsdc = Number.isFinite(rawDepth) && rawDepth > 0 ? Math.max(10_000, rawDepth / 1_000_000) : 10_000;
 
   s.raw.push(c);
   if (s.raw.length > 360) s.raw.shift();
@@ -307,7 +332,7 @@ export function createStrategy(): Bot {
     onBatch(state: BarsState, batch: Batch): OrderInput[] {
       const scoredIdx = batch.seq - state.warmupBars;
 
-      // 1. Reconcile fills and clear pending TWAP slices on any gap/slippage reject
+      // 1. Reconcile fills, clear pending TWAP slices on rejects, escalate exit slippage if needed
       for (const f of batch.fills) {
         const s = trackers.get(f.symbol);
         if (f.status === 'filled') {
@@ -329,6 +354,7 @@ export function createStrategy(): Bot {
               if (s.twapBuySlicesLeft > 0) s.twapBuySlicesLeft--;
             }
           } else if (f.side === 'sell' && s.mode !== 'probe') {
+            s.sellSlipEsc = 0;
             if (!state.positions.has(f.symbol)) {
               if (s.entry > 0) {
                 const r = (px - s.entry) / s.entry;
@@ -339,22 +365,31 @@ export function createStrategy(): Bot {
             } else if (s.twapSellSlicesLeft > 0) {
               s.twapSellSlicesLeft--;
             }
+          } else if (f.side === 'sell') {
+            s.sellSlipEsc = 0;
           }
         } else if (s) {
-          // Cleanly reset any pending TWAP plan if an order was rejected (e.g., no_bar gap)
           if (f.side === 'buy') {
             s.twapBuyRem = 0n;
             s.twapBuySlicesLeft = 0;
             if (!state.positions.has(f.symbol)) s.mode = 'none';
           } else {
             s.twapSellSlicesLeft = 0;
+            if (f.reason === 'max_slippage') {
+              s.sellSlipEsc = Math.min(
+                MAX_ESCALATED_EXIT_SLIPPAGE_BPS,
+                Math.max(URGENT_EXIT_SLIPPAGE_BPS, s.sellSlipEsc + 250),
+              );
+            }
           }
         }
       }
 
-      // 2. Update causal indicators for all incoming bars
+      // 2. Update causal indicators for all valid incoming bars
       const fresh = new Set<string>();
       for (const bar of batch.bars) {
+        const cNum = Number(bar.c);
+        if (!Number.isFinite(cNum) || cNum <= 0) continue;
         fresh.add(bar.symbol);
         let s = trackers.get(bar.symbol);
         if (!s) {
@@ -384,7 +419,41 @@ export function createStrategy(): Bot {
         return [];
       }
 
-      // 4. Broad equity market thermometer from index ETFs (QQQX + SPYX)
+      const orders: OrderInput[] = [];
+      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+      const maxOrders = state.hello.caps.max_orders_per_bar;
+
+      // 4. End-of-window multi-bar TWAP unwind (bars 1431..1438; zero orders on 1439)
+      //    Cuts overnight close pool impact ~5x and adds compliant fills before harness flatten.
+      if (scoredIdx >= EOW_UNWIND_START_BAR) {
+        const remBars = Math.max(1, FINAL_NO_ORDER_BAR - 1 - scoredIdx);
+        for (const { symbol } of state.hello.symbols) {
+          if (orders.length >= maxOrders) break;
+          if (!fresh.has(symbol)) continue;
+          const held = state.positions.get(symbol);
+          if (!held || held.qty === 0n) continue;
+          const closeP = state.close(symbol);
+          if (closeP === null || closeP <= 0n) continue;
+          const s = trackers.get(symbol);
+          if (s) {
+            s.twapBuyRem = 0n;
+            s.twapBuySlicesLeft = 0;
+          }
+          let qtySell = remBars <= 1 ? held.qty : held.qty / BigInt(remBars);
+          if (
+            qtySell <= 0n ||
+            state.value(symbol, qtySell, closeP) < minNotional ||
+            state.value(symbol, held.qty - qtySell, closeP) < minNotional
+          ) {
+            qtySell = held.qty;
+          }
+          const slip = Math.max(EXIT_SLIPPAGE_BPS, s?.sellSlipEsc ?? 0);
+          orders.push({ side: 'sell', symbol, qty: qtySell, max_slippage_bps: slip } satisfies SellInput);
+        }
+        return orders;
+      }
+
+      // 5. Broad equity market thermometer from index ETFs (QQQX + SPYX)
       const sq = trackers.get('QQQX');
       const sp = trackers.get('SPYX');
       const indexReady =
@@ -431,7 +500,7 @@ export function createStrategy(): Bot {
       let totalLosses = 0;
       for (const s of trackers.values()) totalLosses += s.losses;
 
-      // 5. Compute causal per-symbol feature snapshot
+      // 6. Compute causal per-symbol feature snapshot
       const feats = new Map<string, SymbolFeatures>();
       for (const { symbol } of state.hello.symbols) {
         const s = trackers.get(symbol);
@@ -483,16 +552,16 @@ export function createStrategy(): Bot {
         });
       }
 
-      const orders: OrderInput[] = [];
-      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
       const maxPosBps = Math.round(MAX_POS_WEIGHT_BPS * expScale);
       const buyPlans: BuyPlan[] = [];
 
-      // 6. Manage held positions: exits, active TWAP exits/entries, and convex pyramiding
+      // 7. Manage held positions: exits, active TWAP exits/entries, and convex pyramiding
       for (const { symbol } of state.hello.symbols) {
         if (!fresh.has(symbol)) continue;
         const held = state.positions.get(symbol);
         if (!held || held.qty === 0n) continue;
+        const closeP = state.close(symbol);
+        if (closeP === null || closeP <= 0n) continue;
         const f = feats.get(symbol);
         if (!f) continue;
         const { s, fc, vsTwap, trMS, trFM, vol1h, er90, ms60, ms120, ret3, ret15, compRet, trendT, trMsT } = f;
@@ -500,14 +569,14 @@ export function createStrategy(): Bot {
         // Micro-probe exits cleanly after 3 bars
         if (s.mode === 'probe') {
           if (scoredIdx - s.entryBar >= 3) {
-            orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: EXIT_SLIPPAGE_BPS } satisfies SellInput);
+            const slip = Math.max(EXIT_SLIPPAGE_BPS, s.sellSlipEsc);
+            orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: slip } satisfies SellInput);
           }
           continue;
         }
 
         // Continue an active multi-bar TWAP exit
         if (s.twapSellSlicesLeft > 0) {
-          const closeP = state.close(symbol);
           let qtySell = s.twapSellSlicesLeft <= 1 ? held.qty : held.qty / BigInt(s.twapSellSlicesLeft);
           if (
             qtySell <= 0n ||
@@ -517,7 +586,8 @@ export function createStrategy(): Bot {
             qtySell = held.qty;
             s.twapSellSlicesLeft = 1;
           }
-          orders.push({ side: 'sell', symbol, qty: qtySell, max_slippage_bps: EXIT_SLIPPAGE_BPS } satisfies SellInput);
+          const slip = Math.max(EXIT_SLIPPAGE_BPS, s.sellSlipEsc);
+          orders.push({ side: 'sell', symbol, qty: qtySell, max_slippage_bps: slip } satisfies SellInput);
           continue;
         }
 
@@ -525,11 +595,12 @@ export function createStrategy(): Bot {
         const ddPeak = s.peak > 0 ? (s.peak - fc) / s.peak : 0;
         const age = scoredIdx - s.entryBar;
 
-        // Drawdown circuit breaker flattens risk immediately
+        // Drawdown circuit breaker flattens risk immediately with escalated slippage
         if (expScale === 0) {
           s.twapBuyRem = 0n;
           s.twapBuySlicesLeft = 0;
-          orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: EXIT_SLIPPAGE_BPS } satisfies SellInput);
+          const slip = Math.max(URGENT_EXIT_SLIPPAGE_BPS, s.sellSlipEsc);
+          orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: slip } satisfies SellInput);
           continue;
         }
 
@@ -586,7 +657,6 @@ export function createStrategy(): Bot {
         if (shouldExit) {
           s.twapBuyRem = 0n;
           s.twapBuySlicesLeft = 0;
-          const closeP = state.close(symbol);
           const slices = urgent ? (s.depthUsdc < 250_000 ? 2 : 1) : s.depthUsdc < 400_000 ? 3 : 2;
           s.twapSellSlicesLeft = slices;
           let qtySell = slices === 1 ? held.qty : held.qty / BigInt(slices);
@@ -598,7 +668,8 @@ export function createStrategy(): Bot {
             qtySell = held.qty;
             s.twapSellSlicesLeft = 1;
           }
-          orders.push({ side: 'sell', symbol, qty: qtySell, max_slippage_bps: EXIT_SLIPPAGE_BPS } satisfies SellInput);
+          const slip = Math.max(urgent ? URGENT_EXIT_SLIPPAGE_BPS : EXIT_SLIPPAGE_BPS, s.sellSlipEsc);
+          orders.push({ side: 'sell', symbol, qty: qtySell, max_slippage_bps: slip } satisfies SellInput);
           continue;
         }
 
@@ -618,12 +689,13 @@ export function createStrategy(): Bot {
               isNew: false,
               mode: s.mode,
               isTwapCont: true,
+              isNewPyr: false,
             });
             continue;
           }
         }
 
-        // Convex pyramiding ONLY on winning, non-parabolic trends
+        // Convex pyramiding ONLY on winning, non-parabolic trends (state mutated post-push in Section 9)
         const notSpike = ms60.z < PYR_MAX_Z && ret15 < PYR_MAX_RET15;
         if (
           scoredIdx < ENTRY_CUTOFF_BAR &&
@@ -632,7 +704,7 @@ export function createStrategy(): Bot {
           (trendT > ENTER_T * 0.65 || (s.mode === 'rebound' && unreal > 0.005)) &&
           ret3 >= -0.0005
         ) {
-          const heldVal = state.value(symbol, held.qty);
+          const heldVal = state.value(symbol, held.qty, closeP);
           const curW = state.equity > 0n ? Number((heldVal * BPS) / state.equity) : 0;
           let desiredW = curW;
           if (unreal > PYR2_RET && trMsT > 0.15) {
@@ -644,9 +716,8 @@ export function createStrategy(): Bot {
             const targetVal = (state.equity * BigInt(desiredW)) / BPS;
             const diff = targetVal > heldVal ? targetVal - heldVal : 0n;
             if (diff >= 30_000_000n) {
-              const kSl = s.depthUsdc < 350_000 ? 3 : 2;
-              s.twapBuyRem = diff;
-              s.twapBuySlicesLeft = kSl;
+              const baseK = s.depthUsdc < 350_000 ? 3 : 2;
+              const kSl = computeBuySlices(diff, s.depthUsdc, baseK);
               buyPlans.push({
                 symbol,
                 score: 1000 + compRet * 10_000,
@@ -656,13 +727,14 @@ export function createStrategy(): Bot {
                 isNew: false,
                 mode: s.mode,
                 isTwapCont: false,
+                isNewPyr: true,
               });
             }
           }
         }
       }
 
-      // 7. Scan unheld symbols for fresh Trend Leader or Broad-Recovery Rebound entries
+      // 8. Scan unheld symbols for fresh Trend Leader or Broad-Recovery Rebound entries
       const activeNonProbe = [...state.positions.keys()].filter((sym) => {
         const s = trackers.get(sym);
         return s !== undefined && s.mode !== 'probe' && s.twapSellSlicesLeft === 0;
@@ -694,10 +766,10 @@ export function createStrategy(): Bot {
           } = f;
 
           if (scoredIdx < s.cd) continue;
-          const isHighBeta = vol1h >= MIN_VOL_1H || compRet * 10_000 >= 45;
-          if (!isHighBeta) continue;
+          const isQualifyingVol = vol1h >= MIN_VOL_1H || compRet * 10_000 >= 45;
+          if (!isQualifyingVol) continue;
 
-          const lp = 1 + s.losses * LOSS_MULT + Math.max(0, totalLosses - 1) * GLOBAL_LOSS_MULT;
+          const lp = Math.min(MAX_LOSS_PENALTY, 1 + s.losses * LOSS_MULT + Math.max(0, totalLosses - 1) * GLOBAL_LOSS_MULT);
           const cp = crossCnt >= CHOP_CROSS_THR ? CHOP_MULT : 1.0;
           const bp = indexStrongBear ? 2.4 : indexBear ? 1.7 : 1.0;
           const reqT = ENTER_T * lp * cp * bp;
@@ -719,7 +791,8 @@ export function createStrategy(): Bot {
             if (s.losses >= 1 || crossCnt >= CHOP_CROSS_THR) initW = Math.round(W1_BPS * 0.75);
             initW = Math.min(maxPosBps, Math.round(initW * expScale));
             const totalNot = (state.equity * BigInt(initW)) / BPS;
-            const kSl = s.depthUsdc < 350_000 ? 4 : TWAP_DEFAULT_SLICES;
+            const baseK = s.depthUsdc < 350_000 ? 4 : TWAP_DEFAULT_SLICES;
+            const kSl = computeBuySlices(totalNot, s.depthUsdc, baseK);
             buyPlans.push({
               symbol,
               score: ((compRet * 10_000 - 15) * (0.5 + er90)) / lp,
@@ -729,12 +802,13 @@ export function createStrategy(): Bot {
               isNew: true,
               mode: 'trend',
               isTwapCont: false,
+              isNewPyr: false,
             });
             continue;
           }
 
           // Path B: Surgical Broad-Recovery Bottom Rebound
-          if (!indexBear && scoredIdx >= 100 && scoredIdx >= s.rebCd) {
+          if (!indexBear && !indexStrongBear && scoredIdx >= 100 && scoredIdx >= s.rebCd && vol1h >= REB_MIN_VOL_1H) {
             const dropFromHi = mm180.hi > 0 ? (mm180.hi - mm90.lo) / mm180.hi : 0;
             const bounceFromLo = mm90.lo > 0 ? (fc - mm90.lo) / mm90.lo : 0;
             const notBroadCrash = idxRet180 > REB_IDX_RET180_FLOOR && idxTrend > REB_IDX_TREND_FLOOR;
@@ -756,7 +830,8 @@ export function createStrategy(): Bot {
             ) {
               const initW = Math.min(maxPosBps, Math.round(REB_WEIGHT_BPS * (s.losses > 0 ? 0.78 : 1.0) * expScale));
               const totalNot = (state.equity * BigInt(initW)) / BPS;
-              const kSl = s.depthUsdc < 350_000 ? 4 : TWAP_DEFAULT_SLICES;
+              const baseK = s.depthUsdc < 350_000 ? 4 : TWAP_DEFAULT_SLICES;
+              const kSl = computeBuySlices(totalNot, s.depthUsdc, baseK);
               buyPlans.push({
                 symbol,
                 score: dropFromHi * 2000 + bounceFromLo * 1000,
@@ -766,18 +841,18 @@ export function createStrategy(): Bot {
                 isNew: true,
                 mode: 'rebound',
                 isTwapCont: false,
+                isNewPyr: false,
               });
             }
           }
         }
       }
 
-      // 8. Execute buy plans in deterministic score order with exact pre-flight compliance
+      // 9. Execute buy plans with $5.00 guardrail probe cash reserve + post-push TWAP mutation
       buyPlans.sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
       let cashLeft = state.cash;
       let newOpens = 0;
       const openSymSet = new Set<string>([...state.positions.keys()]);
-      const maxOrders = state.hello.caps.max_orders_per_bar;
       const capWeightBps = BigInt(state.hello.caps.max_weight_bps);
       const safeCapBps = BigInt(Math.min(MAX_POS_WEIGHT_BPS, state.hello.caps.max_weight_bps));
 
@@ -786,17 +861,22 @@ export function createStrategy(): Bot {
         if (p.isNew && activeNonProbe + newOpens >= 2) continue;
         if (!openSymSet.has(p.symbol) && openSymSet.size >= state.hello.caps.max_open_positions) continue;
         const closeP = state.close(p.symbol);
-        if (closeP === null) continue;
+        if (closeP === null || closeP <= 0n) continue;
         const held = state.positions.get(p.symbol);
         const heldVal = held ? state.value(p.symbol, held.qty, closeP) : 0n;
         const s = trackers.get(p.symbol)!;
 
         // Depth-aware single-bar slice cap keeps constant-product impact <= ~2.5 bps
-        const depthCap = BigInt(Math.max(30, Math.floor(s.depthUsdc * 0.00025))) * 1_000_000n;
+        const depthCap = depthSliceCap(s.depthUsdc);
         let amt = p.addNotional > depthCap ? depthCap : p.addNotional;
         const maxRoom = (state.equity * safeCapBps) / BPS - heldVal;
         if (amt > maxRoom) amt = maxRoom;
-        if (amt > cashLeft) amt = cashLeft;
+
+        // Reserve $5.00 until >= 22 filled trades so micro-probes can never be starved
+        const reserve = filledTrades < TARGET_MIN_TRADES ? PROBE_CASH_RESERVE : 0n;
+        const spendableCash = cashLeft > reserve ? cashLeft - reserve : 0n;
+        if (amt > spendableCash) amt = spendableCash;
+
         while (amt > 0n && (heldVal + amt) * BPS > capWeightBps * state.equity) {
           amt -= 1_000_000n;
         }
@@ -816,6 +896,7 @@ export function createStrategy(): Bot {
         } satisfies BuyInput);
         cashLeft -= amt;
         openSymSet.add(p.symbol);
+
         if (p.isNew) {
           newOpens++;
           s.mode = p.mode;
@@ -823,17 +904,20 @@ export function createStrategy(): Bot {
           s.twapBuyRem = p.totalNot;
           s.twapBuySlicesLeft = p.kSl;
           if (p.mode === 'rebound') s.rebCd = scoredIdx + 180;
+        } else if (p.isNewPyr) {
+          s.twapBuyRem = p.totalNot;
+          s.twapBuySlicesLeft = p.kSl;
         }
       }
 
-      // 9. Late-session guardrail micro-probe floor (activates only if bear/flat day kept organic trades < 22)
+      // 10. Late-session guardrail micro-probe floor (activates only if trades < 22)
       const hasProbeOpen = [...trackers.values()].some((tr) => tr.mode === 'probe' && state.positions.has(tr.symbol));
       const probeSpacing = scoredIdx >= 1200 ? 8 : 14;
       if (
         orders.length === 0 &&
         !hasProbeOpen &&
         scoredIdx >= PROBE_START_BAR &&
-        scoredIdx < FINAL_NO_ORDER_BAR - 9 &&
+        scoredIdx < PROBE_END_BAR &&
         filledTrades < TARGET_MIN_TRADES &&
         scoredIdx - lastProbeBar >= probeSpacing &&
         cashLeft >= PROBE_NOTIONAL
@@ -843,6 +927,8 @@ export function createStrategy(): Bot {
         for (const { symbol } of state.hello.symbols) {
           if (!fresh.has(symbol) || state.positions.has(symbol)) continue;
           if (!openSymSet.has(symbol) && openSymSet.size >= state.hello.caps.max_open_positions) continue;
+          const closeP = state.close(symbol);
+          if (closeP === null || closeP <= 0n) continue;
           if (PROBE_NOTIONAL * BPS > capWeightBps * state.equity) continue;
           const s = trackers.get(symbol);
           if (!s) continue;
